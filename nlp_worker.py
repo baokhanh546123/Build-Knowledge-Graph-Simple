@@ -134,7 +134,6 @@ def annotations_to_structs(df, save_tokens):
         "'text', c.result, "
         "'begin', cast(c.begin as int), "
         "'end', cast(c.end as int), "
-        "'label', c.metadata['entity'], "
         f"'label', {label_map_expression()}, "
         "'sentence_id', cast(c.metadata['sentence'] as int), "
         f"'confidence', {chunk_confidence_expression()}))"
