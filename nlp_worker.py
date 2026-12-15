@@ -99,13 +99,28 @@ def start_worker_spark(driver_memory: str, cores: str) -> SparkSession:
     except ImportError:
         use_gpu = False
 
-    spark = sparknlp.start(gpu=use_gpu, memory=driver_memory)
-    spark.conf.set("spark.master", f"local[{cores}]")
-    spark.conf.set("spark.sql.execution.arrow.pyspark.enabled", "true")
-    spark.conf.set("spark.sql.execution.arrow.maxRecordsPerBatch", "256")
-    spark.conf.set("spark.ui.enabled", "false")
-    return spark
+    nlp_version = sparknlp.version()
+    maven_pkg = (
+        f"com.johnsnowlabs.nlp:spark-nlp-gpu_2.13:{nlp_version}"
+        if use_gpu
+        else f"com.johnsnowlabs.nlp:spark-nlp_2.13:{nlp_version}"
+    )
 
+    spark = (
+        SparkSession.builder
+        .appName("ESKG-NLP-Worker")
+        .master(f"local[{cores}]")
+        .config("spark.driver.memory", driver_memory)
+        .config("spark.jars.packages", maven_pkg)
+        .config("spark.serializer", "org.apache.spark.serializer.KryoSerializer")
+        .config("spark.kryoserializer.buffer.max", "2000M")
+        .config("spark.driver.maxResultSize", "0")
+        .config("spark.ui.enabled", "false")
+        .config("spark.sql.execution.arrow.pyspark.enabled", "true")
+        .config("spark.sql.execution.arrow.maxRecordsPerBatch", "256")
+        .getOrCreate()
+    )
+    return spark
 
 def build_nlp_pipeline(
     embeddings_model: str,
