@@ -18,7 +18,6 @@ def parse_args():
 
 
 def start_spark(driver_memory):
-    os.environ.pop("PYSPARK_SUBMIT_ARGS", None)
     from pyspark.sql import SparkSession
 
     return (
@@ -28,7 +27,6 @@ def start_spark(driver_memory):
         .config("spark.driver.memory", driver_memory)
         .config("spark.driver.maxResultSize", "512m")
         .config("spark.ui.enabled", "false")
-        .config("spark.jars.packages", SPARKNLP_PACKAGE)
         .config("spark.serializer", "org.apache.spark.serializer.KryoSerializer")
         .config("spark.kryoserializer.buffer.max", "1000M")
         .config("spark.sql.shuffle.partitions", "2")
