@@ -1,5 +1,66 @@
+import argparse
+import os
+import sys
+import traceback
 
-    
+from pyspark.ml import Pipeline
+from pyspark.sql import SparkSession
+from sparknlp.base import DocumentAssembler
+from sparknlp.annotator import (
+    NerConverter,
+    NerDLModel,
+    SentenceDetector,
+    Tokenizer,
+    WordEmbeddingsModel,
+)
+
+SPARK_NLP_PACKAGE = "com.johnsnowlabs.nlp:spark-nlp-spark400_2.13:7.0.2"
+
+LABEL_TO_COARSE = {
+    "PERSON": "PER", "PER": "PER",
+    "ORG": "ORG",
+    "GPE": "LOC", "LOC": "LOC", "FAC": "LOC",
+    "NORP": "MISC", "EVENT": "MISC", "LANGUAGE": "MISC",
+    "WORK_OF_ART": "MISC", "PRODUCT": "MISC", "LAW": "MISC", "MISC": "MISC",
+}
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--input", required=True)
+    parser.add_argument("--output", required=True)
+    parser.add_argument("--driver-memory", default="6g")
+    parser.add_argument("--embeddings-model", default="glove_100d")
+    parser.add_argument("--ner-model", default="onto_100")
+    parser.add_argument("--save-tokens", action="store_true")
+    return parser.parse_args(argv)
+
+
+def start_spark(driver_memory):
+    return (
+        SparkSession.builder.appName("eskg-nlp-worker")
+        .master("local[*]")
+        .config("spark.driver.memory", driver_memory)
+        .config("spark.driver.maxResultSize", "0")
+        .config("spark.serializer", "org.apache.spark.serializer.KryoSerializer")
+        .config("spark.kryoserializer.buffer.max", "2000M")
+        .config("spark.jars.packages", SPARK_NLP_PACKAGE)
+        .config("spark.sql.ansi.enabled", "false")
+        .getOrCreate()
+    )
+
+
+def build_pipeline(embeddings_model, ner_model):
+    document_assembler = (
+        DocumentAssembler()
+        .setInputCol("clean_content")
+        .setOutputCol("document")
+    )
+    sentence_detector = (
+        SentenceDetector()
+        .setInputCols(["document"])
+        .setOutputCol("sentence")
+    )
   
     tokenizer = (
         Tokenizer()
@@ -21,6 +82,7 @@
         NerConverter()
         .setInputCols(["sentence", "token", "ner"])
         .setOutputCol("ner_chunk")
+        .setWhiteList(list(LABEL_TO_COARSE.keys()))
     )
 
     return Pipeline(
@@ -50,7 +112,10 @@ def chunk_confidence_expression():
     )
     return f"coalesce(cast(c.metadata['confidence'] as double), {token_mean})"
 
-
+def label_map_expression():
+    pairs = ", ".join(f"'{k}', '{v}'" for k, v in LABEL_TO_COARSE.items())
+    return f"element_at(map({pairs}), c.metadata['entity'])"
+    
 def annotations_to_structs(df, save_tokens):
     from pyspark.sql import functions as F
 
@@ -70,6 +135,7 @@ def annotations_to_structs(df, save_tokens):
         "'begin', cast(c.begin as int), "
         "'end', cast(c.end as int), "
         "'label', c.metadata['entity'], "
+        f"'label', {label_map_expression()}, "
         "'sentence_id', cast(c.metadata['sentence'] as int), "
         f"'confidence', {chunk_confidence_expression()}))"
     )
@@ -93,7 +159,6 @@ def annotations_to_structs(df, save_tokens):
         columns.append(tokens.alias("tokens"))
 
     return df.select(*columns)
-
 
 def run(args):
     from pyspark.sql import functions as F
@@ -124,7 +189,7 @@ def run(args):
 
         if not documents.take(1):
             raise ValueError(f"Empty NLP input after validation: {args.input}")
-
+        documents = documents.repartition(max(2, os.cpu_count() or 2))
         pipeline = build_pipeline(
             embeddings_model=args.embeddings_model,
             ner_model=args.ner_model,
