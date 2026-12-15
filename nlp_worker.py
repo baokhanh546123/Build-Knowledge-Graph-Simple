@@ -174,18 +174,25 @@ def build_nlp_pipeline(
     return Pipeline(stages=[document, sentence, tokenizer, embeddings, ner, ner_converter, pos, dep])
 
 
+def _as_list(val: Any) -> List[Any]:
+    if val is None:
+        return []
+    if hasattr(val, "tolist"):
+        return val.tolist()
+    return list(val)
+
 def _extract_doc_annotations(
     doc_id: str,
-    sent_annots: List[Any],
-    tok_annots: List[Any],
-    pos_annots: List[Any],
-    dep_annots: List[Any],
-    ent_annots: List[Any],
+    sent_annots: Any,
+    tok_annots: Any,
+    pos_annots: Any,
+    dep_annots: Any,
+    ent_annots: Any,
 ) -> Dict[str, Any]:
     sentences_out: List[Dict[str, Any]] = []
     sent_spans: List[tuple] = []
 
-    for idx, s in enumerate(sent_annots or []):
+    for idx, s in enumerate(_as_list(sent_annots)):
         s_begin = int(s["begin"])
         s_end = int(s["end"])
         sentences_out.append(
@@ -207,12 +214,10 @@ def _extract_doc_annotations(
                 return sid
         return 0
 
-    # Gom token theo từng câu và đánh số token_idx 1-based theo chuẩn CoNLL-U
-    # để khớp với _build_sentence_dep_graph (head > 0 trỏ tới token_idx, 0 là ROOT)
     tokens_by_sent: Dict[int, List[Dict[str, Any]]] = {}
-    tok_list = tok_annots or []
-    pos_list = pos_annots or []
-    dep_list = dep_annots or []
+    tok_list = _as_list(tok_annots)
+    pos_list = _as_list(pos_annots)
+    dep_list = _as_list(dep_annots)
 
     for i, t in enumerate(tok_list):
         t_begin = int(t["begin"])
@@ -233,7 +238,7 @@ def _extract_doc_annotations(
                     raw_head = 0
 
         sent_bucket = tokens_by_sent.setdefault(sid, [])
-        token_idx = len(sent_bucket) + 1  # 1-based index trong câu
+        token_idx = len(sent_bucket) + 1
         sent_bucket.append(
             {
                 "sentence_id": sid,
@@ -250,9 +255,8 @@ def _extract_doc_annotations(
     for sid in sorted(tokens_by_sent):
         tokens_out.extend(tokens_by_sent[sid])
 
-    # Trích xuất mentions và ánh xạ sang token_indices trong câu tương ứng
     mentions_out: List[Dict[str, Any]] = []
-    for ent in ent_annots or []:
+    for ent in _as_list(ent_annots):
         e_begin = int(ent["begin"])
         e_end = int(ent["end"])
         e_text = str(ent["result"] or "")
@@ -269,7 +273,7 @@ def _extract_doc_annotations(
         if raw_conf is not None:
             try:
                 parsed_conf = float(raw_conf)
-                if parsed_conf == parsed_conf:  # Loại bỏ NaN
+                if parsed_conf == parsed_conf:
                     conf_val = parsed_conf
             except ValueError:
                 conf_val = None
@@ -298,8 +302,7 @@ def _extract_doc_annotations(
         "mentions": mentions_out,
         "tokens": tokens_out,
     }
-
-
+    
 def main(argv: Optional[List[str]] = None) -> int:
     logging.basicConfig(
         level=logging.INFO,
