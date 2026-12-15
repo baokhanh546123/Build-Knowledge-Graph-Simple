@@ -128,8 +128,8 @@ def run(args):
         )
         
         model = pipeline.fit(sample)
-                structured = annotations_to_structs(model.transform(documents), args.save_tokens)
-                structured.write.mode("overwrite").parquet(args.output)
+        structured = annotations_to_structs(model.transform(documents), args.save_tokens)
+        structured.write.mode("overwrite").parquet(args.output)
     finally:
         try:
             spark.stop()
