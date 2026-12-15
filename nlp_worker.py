@@ -1,11 +1,3 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-nlp_worker.py
-Isolated Spark-NLP worker process for ESKG pipeline.
-Processes a single Parquet input batch and outputs structured sentences,
-NER mentions (with mapped token_indices and confidence), and CoNLL-U tokens.
-"""
 
 from __future__ import annotations
 
