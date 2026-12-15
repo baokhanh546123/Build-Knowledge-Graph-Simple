@@ -39,7 +39,7 @@ def parse_args(argv=None):
 def start_spark(driver_memory):
     return (
         SparkSession.builder.appName("eskg-nlp-worker")
-        .master("local[*]")
+        .master("local[2]")
         .config("spark.driver.memory", driver_memory)
         .config("spark.driver.maxResultSize", "0")
         .config("spark.serializer", "org.apache.spark.serializer.KryoSerializer")
@@ -188,7 +188,7 @@ def run(args):
 
         if not documents.take(1):
             raise ValueError(f"Empty NLP input after validation: {args.input}")
-        documents = documents.repartition(max(2, os.cpu_count() or 2))
+        documents = documents.repartition(64)
         pipeline = build_pipeline(
             embeddings_model=args.embeddings_model,
             ner_model=args.ner_model,
