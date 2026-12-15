@@ -115,9 +115,21 @@ def run(args):
     spark = start_spark(args.driver_memory)
     try:
         documents = spark.read.parquet(args.input)
-        model = build_pipeline(args.embeddings_model, args.ner_model).fit(documents.limit(0))
-        structured = annotations_to_structs(model.transform(documents), args.save_tokens)
-        structured.write.mode("overwrite").parquet(args.output)
+        sample = documents.limit(1)
+
+        if not sample.take(1):
+            raise ValueError(
+                f"Empty NLP input: {args.input}"
+            )
+        
+        pipeline = build_pipeline(
+            args.embeddings_model,
+            args.ner_model
+        )
+        
+        model = pipeline.fit(sample)
+                structured = annotations_to_structs(model.transform(documents), args.save_tokens)
+                structured.write.mode("overwrite").parquet(args.output)
     finally:
         try:
             spark.stop()
