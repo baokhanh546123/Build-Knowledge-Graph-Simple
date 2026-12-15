@@ -18,6 +18,12 @@ def parse_args():
 
 
 def start_spark(driver_memory):
+    os.environ["PYSPARK_SUBMIT_ARGS"] = (
+        f"--driver-memory {driver_memory} "
+        f"--packages {SPARKNLP_PACKAGE} "
+        "pyspark-shell"
+    )
+
     from pyspark.sql import SparkSession
 
     return (
@@ -28,12 +34,10 @@ def start_spark(driver_memory):
         .config("spark.driver.maxResultSize", "512m")
         .config("spark.ui.enabled", "false")
         .config("spark.serializer", "org.apache.spark.serializer.KryoSerializer")
-        .config("spark.kryoserializer.buffer.max", "1000M")
         .config("spark.sql.shuffle.partitions", "2")
         .config("spark.default.parallelism", "2")
         .getOrCreate()
     )
-
 
 def build_pipeline(embeddings_model, ner_model):
     from pyspark.ml import Pipeline
