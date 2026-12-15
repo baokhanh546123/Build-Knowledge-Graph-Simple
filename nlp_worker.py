@@ -1,12 +1,14 @@
-
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_right
 import gc
 import logging
 import os
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 import sparknlp
@@ -90,6 +92,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--dep-model", default="dependency_conllu", help="Spark-NLP dependency parser model")
     return parser.parse_args(argv)
 
+
 def start_worker_spark(driver_memory: str, cores: str) -> SparkSession:
     os.environ.pop("PYSPARK_SUBMIT_ARGS", None)
     try:
@@ -98,23 +101,21 @@ def start_worker_spark(driver_memory: str, cores: str) -> SparkSession:
     except ImportError:
         use_gpu = False
 
-    # Truyền toàn bộ cấu hình vào params của sparknlp.start()
-    # để spark-nlp tự chọn đúng Maven JAR cho PySpark 4.0.0 và khóa cấu hình trước khi JVM chạy
     params = {
         "spark.master": f"local[{cores}]",
         "spark.app.name": "ESKG-NLP-Worker",
         "spark.ui.enabled": "false",
         "spark.sql.execution.arrow.pyspark.enabled": "true",
-        "spark.sql.execution.arrow.maxRecordsPerBatch": "256",
+        "spark.sql.execution.arrow.maxRecordsPerBatch": "32",
     }
 
-    spark = sparknlp.start(
+    return sparknlp.start(
         gpu=use_gpu,
         memory=driver_memory,
         params=params,
     )
-    return spark
-    
+
+
 def build_nlp_pipeline(
     embeddings_model: str,
     ner_model: str,
@@ -132,6 +133,7 @@ def build_nlp_pipeline(
         SentenceDetector()
         .setInputCols(["document"])
         .setOutputCol("sentence")
+        .setMaxLength(1500)
         .setExplodeSentences(False)
     )
 
@@ -151,6 +153,7 @@ def build_nlp_pipeline(
         NerDLModel.pretrained(ner_model, "en")
         .setInputCols(["sentence", "token", "embeddings"])
         .setOutputCol("ner")
+        .setBatchSize(8)
     )
 
     ner_converter = (
@@ -179,7 +182,36 @@ def _as_list(val: Any) -> List[Any]:
         return []
     if hasattr(val, "tolist"):
         return val.tolist()
-    return list(val)
+    try:
+        return list(val)
+    except Exception:
+        return []
+
+
+def _safe_get(obj: Any, key: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    try:
+        if isinstance(obj, dict):
+            return obj.get(key, default)
+        if hasattr(obj, "__fields__") and key in obj.__fields__:
+            return obj[key]
+        return getattr(obj, key, default)
+    except Exception:
+        return default
+
+
+def _to_dict(meta: Any) -> Dict[str, Any]:
+    """Chuyển đổi an toàn metadata từ dict hoặc list/ndarray các tuple (k, v) của PyArrow."""
+    if meta is None:
+        return {}
+    if isinstance(meta, dict):
+        return meta
+    try:
+        return dict(meta)
+    except Exception:
+        return {}
+
 
 def _extract_doc_annotations(
     doc_id: str,
@@ -190,24 +222,32 @@ def _extract_doc_annotations(
     ent_annots: Any,
 ) -> Dict[str, Any]:
     sentences_out: List[Dict[str, Any]] = []
-    sent_spans: List[tuple] = []
+    sent_spans: List[Tuple[int, int, int]] = []
+    sent_begins: List[int] = []
 
-    for idx, s in enumerate(_as_list(sent_annots)):
-        s_begin = int(s["begin"])
-        s_end = int(s["end"])
-        sentences_out.append(
-            {
+    try:
+        for idx, s in enumerate(_as_list(sent_annots)):
+            s_begin = int(_safe_get(s, "begin", 0) or 0)
+            s_end = int(_safe_get(s, "end", 0) or 0)
+            text = str(_safe_get(s, "result", "") or "")
+            sentences_out.append({
                 "sentence_id": idx,
                 "begin": s_begin,
                 "end": s_end,
-                "text": str(s["result"] or ""),
-            }
-        )
-        sent_spans.append((idx, s_begin, s_end))
+                "text": text,
+            })
+            sent_spans.append((idx, s_begin, s_end))
+            sent_begins.append(s_begin)
+    except Exception as e:
+        LOGGER.warning("Failed parsing sentences for doc_id=%s: %s", doc_id, e)
 
     def locate_sentence(begin: int, end: int) -> int:
-        for sid, sb, se in sent_spans:
-            if begin >= sb and end <= se:
+        if not sent_spans:
+            return 0
+        pos_idx = bisect_right(sent_begins, begin) - 1
+        if 0 <= pos_idx < len(sent_spans):
+            sid, sb, se = sent_spans[pos_idx]
+            if begin <= se and end >= sb:
                 return sid
         for sid, sb, se in sent_spans:
             if begin <= se and end >= sb:
@@ -219,37 +259,52 @@ def _extract_doc_annotations(
     pos_list = _as_list(pos_annots)
     dep_list = _as_list(dep_annots)
 
+    if len(tok_list) != len(pos_list) or len(tok_list) != len(dep_list):
+        LOGGER.warning(
+            "Length mismatch doc_id=%s: tok=%d pos=%d dep=%d",
+            doc_id, len(tok_list), len(pos_list), len(dep_list),
+        )
+
     for i, t in enumerate(tok_list):
-        t_begin = int(t["begin"])
-        t_end = int(t["end"])
-        meta = t["metadata"] or {}
-        raw_sid = meta.get("sentence")
-        sid = int(raw_sid) if raw_sid is not None and str(raw_sid).isdigit() else locate_sentence(t_begin, t_end)
+        try:
+            if t is None:
+                continue
 
-        pos_tag = str(pos_list[i]["result"]) if i < len(pos_list) and pos_list[i]["result"] else ""
-        raw_head = 0
-        if i < len(dep_list):
-            d_meta = dep_list[i]["metadata"] or {}
-            head_str = d_meta.get("head")
-            if head_str is not None:
-                try:
-                    raw_head = int(head_str)
-                except ValueError:
-                    raw_head = 0
+            t_begin = int(_safe_get(t, "begin", 0) or 0)
+            t_end = int(_safe_get(t, "end", 0) or 0)
+            meta = _to_dict(_safe_get(t, "metadata"))
 
-        sent_bucket = tokens_by_sent.setdefault(sid, [])
-        token_idx = len(sent_bucket) + 1
-        sent_bucket.append(
-            {
+            raw_sid = meta.get("sentence")
+            sid = int(raw_sid) if raw_sid is not None and str(raw_sid).isdigit() else locate_sentence(t_begin, t_end)
+
+            pos_tag = ""
+            if i < len(pos_list) and pos_list[i] is not None:
+                pos_tag = str(_safe_get(pos_list[i], "result", "") or "")
+
+            raw_head = 0
+            if i < len(dep_list) and dep_list[i] is not None:
+                d_meta = _to_dict(_safe_get(dep_list[i], "metadata"))
+                head_str = d_meta.get("head")
+                if head_str is not None:
+                    try:
+                        raw_head = int(head_str)
+                    except (ValueError, TypeError):
+                        raw_head = 0
+
+            sent_bucket = tokens_by_sent.setdefault(sid, [])
+            token_idx = len(sent_bucket) + 1
+            sent_bucket.append({
                 "sentence_id": sid,
                 "token_idx": token_idx,
                 "begin": t_begin,
                 "end": t_end,
-                "text": str(t["result"] or ""),
+                "text": str(_safe_get(t, "result", "") or ""),
                 "pos": pos_tag,
                 "head": max(0, raw_head),
-            }
-        )
+            })
+        except Exception as e:
+            LOGGER.warning("Token error at idx=%d doc_id=%s: %s", i, doc_id, e)
+            continue
 
     tokens_out: List[Dict[str, Any]] = []
     for sid in sorted(tokens_by_sent):
@@ -257,35 +312,36 @@ def _extract_doc_annotations(
 
     mentions_out: List[Dict[str, Any]] = []
     for ent in _as_list(ent_annots):
-        e_begin = int(ent["begin"])
-        e_end = int(ent["end"])
-        e_text = str(ent["result"] or "")
-        e_meta = ent["metadata"] or {}
-        label = str(e_meta.get("entity") or "")
-        if not e_text.strip() or not label:
-            continue
+        try:
+            e_begin = int(_safe_get(ent, "begin", 0) or 0)
+            e_end = int(_safe_get(ent, "end", 0) or 0)
+            e_text = str(_safe_get(ent, "result", "") or "")
+            e_meta = _to_dict(_safe_get(ent, "metadata"))
 
-        raw_sid = e_meta.get("sentence")
-        sid = int(raw_sid) if raw_sid is not None and str(raw_sid).isdigit() else locate_sentence(e_begin, e_end)
+            label = str(e_meta.get("entity") or "")
+            if not e_text.strip() or not label:
+                continue
 
-        conf_val: Optional[float] = None
-        raw_conf = e_meta.get("confidence")
-        if raw_conf is not None:
-            try:
-                parsed_conf = float(raw_conf)
-                if parsed_conf == parsed_conf:
-                    conf_val = parsed_conf
-            except ValueError:
-                conf_val = None
+            raw_sid = e_meta.get("sentence")
+            sid = int(raw_sid) if raw_sid is not None and str(raw_sid).isdigit() else locate_sentence(e_begin, e_end)
 
-        matched_indices = [
-            tok["token_idx"]
-            for tok in tokens_by_sent.get(sid, ())
-            if tok["begin"] <= e_end and tok["end"] >= e_begin
-        ]
+            conf_val: Optional[float] = None
+            raw_conf = e_meta.get("confidence")
+            if raw_conf is not None:
+                try:
+                    parsed_conf = float(raw_conf)
+                    if parsed_conf == parsed_conf:
+                        conf_val = parsed_conf
+                except (ValueError, TypeError):
+                    conf_val = None
 
-        mentions_out.append(
-            {
+            matched_indices = [
+                tok["token_idx"]
+                for tok in tokens_by_sent.get(sid, ())
+                if tok["begin"] <= e_end and tok["end"] >= e_begin
+            ]
+
+            mentions_out.append({
                 "sentence_id": sid,
                 "begin": e_begin,
                 "end": e_end,
@@ -293,8 +349,10 @@ def _extract_doc_annotations(
                 "label": label,
                 "confidence": conf_val,
                 "token_indices": matched_indices,
-            }
-        )
+            })
+        except Exception as e:
+            LOGGER.warning("Entity error doc_id=%s: %s", doc_id, e)
+            continue
 
     return {
         "document_id": doc_id,
@@ -302,7 +360,41 @@ def _extract_doc_annotations(
         "mentions": mentions_out,
         "tokens": tokens_out,
     }
-    
+
+
+def transform_partition(iterator):
+    for pdf in iterator:
+        if pdf is None or len(pdf) == 0:
+            yield pd.DataFrame(columns=["document_id", "sentences", "mentions", "tokens"])
+            continue
+
+        records = []
+        for doc_id, s, t, p, d, e in zip(
+            pdf["document_id"],
+            pdf["sent_annots"],
+            pdf["tok_annots"],
+            pdf["pos_annots"],
+            pdf["dep_annots"],
+            pdf["ent_annots"],
+        ):
+            try:
+                rec = _extract_doc_annotations(doc_id, s, t, p, d, e)
+                records.append(rec)
+            except Exception as ex:
+                LOGGER.error("Failed document_id=%s in partition: %s", doc_id, ex, exc_info=True)
+                records.append({
+                    "document_id": str(doc_id) if doc_id is not None else "unknown",
+                    "sentences": [],
+                    "mentions": [],
+                    "tokens": [],
+                })
+
+        if records:
+            yield pd.DataFrame(records)
+        else:
+            yield pd.DataFrame(columns=["document_id", "sentences", "mentions", "tokens"])
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     logging.basicConfig(
         level=logging.INFO,
@@ -316,9 +408,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     spark: Optional[SparkSession] = None
     try:
         spark = start_worker_spark(args.driver_memory, args.cores)
-        raw_df = spark.read.parquet(args.input).select(
-            F.col("document_id").cast("string").alias("document_id"),
-            F.col("clean_content").cast("string").alias("clean_content"),
+        raw_df = (
+            spark.read.parquet(args.input)
+            .select(
+                F.col("document_id").cast("string").alias("document_id"),
+                F.substring(F.col("clean_content").cast("string"), 1, 35000).alias("clean_content"),
+            )
+            .repartition(16)
         )
 
         pipeline = build_nlp_pipeline(
@@ -337,24 +433,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             F.col("entities").alias("ent_annots"),
         )
 
-        def transform_partition(iterator):
-            for pdf in iterator:
-                records = [
-                    _extract_doc_annotations(doc_id, s, t, p, d, e)
-                    for doc_id, s, t, p, d, e in zip(
-                        pdf["document_id"],
-                        pdf["sent_annots"],
-                        pdf["tok_annots"],
-                        pdf["pos_annots"],
-                        pdf["dep_annots"],
-                        pdf["ent_annots"],
-                    )
-                ]
-                if records:
-                    yield pd.DataFrame(records)
-                else:
-                    yield pd.DataFrame(columns=["document_id", "sentences", "mentions", "tokens"])
-
+        # Sử dụng trực tiếp hàm transform_partition cấp module đã có try/except an toàn
         result_df = annotated.mapInPandas(transform_partition, schema=OUTPUT_SCHEMA)
         result_df.write.mode("overwrite").parquet(args.output)
         LOGGER.info("NLP worker completed successfully -> %s", args.output)
