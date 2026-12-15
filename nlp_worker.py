@@ -90,7 +90,6 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--dep-model", default="dependency_conllu", help="Spark-NLP dependency parser model")
     return parser.parse_args(argv)
 
-
 def start_worker_spark(driver_memory: str, cores: str) -> SparkSession:
     os.environ.pop("PYSPARK_SUBMIT_ARGS", None)
     try:
@@ -99,39 +98,23 @@ def start_worker_spark(driver_memory: str, cores: str) -> SparkSession:
     except ImportError:
         use_gpu = False
 
-    # Tìm trực tiếp file JAR đi kèm trong gói pip spark-nlp (tránh lỗi sai tên Maven artifact)
-    sparknlp_dir = os.path.dirname(sparknlp.__file__)
-    local_jars = []
-    for root, _, files in os.walk(sparknlp_dir):
-        for fname in files:
-            if fname.endswith(".jar"):
-                local_jars.append(os.path.join(root, fname))
+    # Truyền toàn bộ cấu hình vào params của sparknlp.start()
+    # để spark-nlp tự chọn đúng Maven JAR cho PySpark 4.0.0 và khóa cấu hình trước khi JVM chạy
+    params = {
+        "spark.master": f"local[{cores}]",
+        "spark.app.name": "ESKG-NLP-Worker",
+        "spark.ui.enabled": "false",
+        "spark.sql.execution.arrow.pyspark.enabled": "true",
+        "spark.sql.execution.arrow.maxRecordsPerBatch": "256",
+    }
 
-    builder = (
-        SparkSession.builder
-        .appName("ESKG-NLP-Worker")
-        .master(f"local[{cores}]")
-        .config("spark.driver.memory", driver_memory)
-        .config("spark.serializer", "org.apache.spark.serializer.KryoSerializer")
-        .config("spark.kryoserializer.buffer.max", "2000M")
-        .config("spark.driver.maxResultSize", "0")
-        .config("spark.ui.enabled", "false")
-        .config("spark.sql.execution.arrow.pyspark.enabled", "true")
-        .config("spark.sql.execution.arrow.maxRecordsPerBatch", "256")
+    spark = sparknlp.start(
+        gpu=use_gpu,
+        memory=driver_memory,
+        params=params,
     )
-
-    if local_jars:
-        builder = builder.config("spark.jars", ",".join(local_jars))
-    else:
-        nlp_version = sparknlp.version()
-        maven_pkg = (
-            f"com.johnsnowlabs.nlp:spark-nlp-gpu-spark40_2.13:{nlp_version}"
-            if use_gpu
-            else f"com.johnsnowlabs.nlp:spark-nlp-spark40_2.13:{nlp_version}"
-        )
-        builder = builder.config("spark.jars.packages", maven_pkg)
-
-    return builder.getOrCreate()
+    return spark
+    
 def build_nlp_pipeline(
     embeddings_model: str,
     ner_model: str,
