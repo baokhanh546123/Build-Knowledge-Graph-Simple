@@ -92,25 +92,114 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--dep-model", default="dependency_conllu", help="Spark-NLP dependency parser model")
     return parser.parse_args(argv)
 
+def get_hardware_profiles() -> Dict[str, Any]:
+    try:
+        cpu_count = os.process_cpu_count() or os.cpu_count() or 1
+    except AttributeError:
+        cpu_count = os.cpu_count() or 1
 
-def start_worker_spark(driver_memory: str, cores: str) -> SparkSession:
-    os.environ.pop("PYSPARK_SUBMIT_ARGS", None)
+    cpu_count = max(1, cpu_count)
+
+    gpu_available = False
+    gpu_memory_gb = 0.0
+
     try:
         import torch
-        use_gpu = torch.cuda.is_available()
-    except ImportError:
-        use_gpu = False
+
+        if torch.cuda.is_available():
+            gpu_available = True
+            gpu_memory_gb = (
+                torch.cuda.get_device_properties(0).total_memory
+                / (1024 ** 3)
+            )
+    except (ImportError, RuntimeError, Exception):
+        gpu_available = False
+
+    profiles = {
+        "cpu": {
+            "gpu": False,
+            "cores": max(1, cpu_count - 1),
+            "ner_batch_size": 8,
+            "sentence_max_length": 1500,
+            "arrow_batch_size": 16,
+            "partitions": max(2, cpu_count * 2),
+            "sentence_batch_target": 128,
+        },
+        "gpu": {
+            "gpu": True,
+            "cores": min(cpu_count, 2),
+            "ner_batch_size": 16,
+            "sentence_max_length": 2000,
+            "arrow_batch_size": 32,
+            "partitions": 2,
+            "sentence_batch_target": 256,
+        },
+    }
+
+    if gpu_memory_gb >= 16:
+        profiles["gpu"].update({
+            "ner_batch_size": 24,
+            "sentence_max_length": 2500,
+            "arrow_batch_size": 48,
+            "sentence_batch_target": 384,
+        })
+    elif gpu_memory_gb >= 8:
+        profiles["gpu"].update({
+            "ner_batch_size": 16,
+            "sentence_max_length": 2000,
+            "arrow_batch_size": 32,
+            "sentence_batch_target": 256,
+        })
+    else:
+        profiles["gpu"].update({
+            "ner_batch_size": 8,
+            "sentence_max_length": 1500,
+            "arrow_batch_size": 16,
+            "sentence_batch_target": 128,
+        })
+
+    selected = "gpu" if gpu_available else "cpu"
+
+    return {
+        "cpu_count": cpu_count,
+        "gpu_available": gpu_available,
+        "gpu_memory_gb": round(gpu_memory_gb, 2),
+        "profiles": profiles,
+        "selected": selected,
+        "active": profiles[selected],
+    }
+    
+def start_worker_spark(
+    driver_memory: str,
+    config: Dict[str, Any],
+) -> SparkSession:
+    os.environ.pop("PYSPARK_SUBMIT_ARGS", None)
 
     params = {
-        "spark.master": f"local[{cores}]",
+        "spark.master": f"local[{config['cores']}]",
         "spark.app.name": "ESKG-NLP-Worker",
         "spark.ui.enabled": "false",
         "spark.sql.execution.arrow.pyspark.enabled": "true",
-        "spark.sql.execution.arrow.maxRecordsPerBatch": "32",
+        "spark.sql.execution.arrow.maxRecordsPerBatch": str(
+            config["arrow_batch_size"]
+        ),
+        "spark.sql.shuffle.partitions": str(config["partitions"]),
+        "spark.default.parallelism": str(config["partitions"]),
     }
 
+    LOGGER.info(
+        "Hardware profile: GPU=%s | Cores=%s | NER batch=%s | "
+        "MaxLength=%s | Arrow=%s | Partitions=%s",
+        config["gpu"],
+        config["cores"],
+        config["ner_batch_size"],
+        config["sentence_max_length"],
+        config["arrow_batch_size"],
+        config["partitions"],
+    )
+
     return sparknlp.start(
-        gpu=use_gpu,
+        gpu=config["gpu"],
         memory=driver_memory,
         params=params,
     )
@@ -121,7 +210,9 @@ def build_nlp_pipeline(
     ner_model: str,
     pos_model: str,
     dep_model: str,
+    config: Dict[str, Any],
 ) -> Pipeline:
+    
     document = (
         DocumentAssembler()
         .setInputCol("clean_content")
@@ -133,7 +224,7 @@ def build_nlp_pipeline(
         SentenceDetector()
         .setInputCols(["document"])
         .setOutputCol("sentence")
-        .setMaxLength(1500)
+        .setMaxLength(config["sentence_max_length"])
         .setExplodeSentences(False)
     )
 
@@ -148,12 +239,12 @@ def build_nlp_pipeline(
         .setInputCols(["sentence", "token"])
         .setOutputCol("embeddings")
     )
-
+    
     ner = (
         NerDLModel.pretrained(ner_model, "en")
         .setInputCols(["sentence", "token", "embeddings"])
         .setOutputCol("ner")
-        .setBatchSize(8)
+        .setBatchSize(config["ner_batch_size"])
     )
 
     ner_converter = (
@@ -407,21 +498,31 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     spark: Optional[SparkSession] = None
     try:
-        spark = start_worker_spark(args.driver_memory, args.cores)
+        hardware = get_hardware_profiles()
+        config = hardware["active"]
+        LOGGER.info(
+            "Hardware detection: CPU=%s | GPU=%s | GPU memory=%s GB | Profile=%s",
+            hardware["cpu_count"],
+            hardware["gpu_available"],
+            hardware["gpu_memory_gb"],
+            hardware["selected"],
+        )
+        spark = start_worker_spark(args.driver_memory, config)
         raw_df = (
             spark.read.parquet(args.input)
             .select(
                 F.col("document_id").cast("string").alias("document_id"),
                 F.substring(F.col("clean_content").cast("string"), 1, 35000).alias("clean_content"),
             )
-            .repartition(16)
+            .repartition(config["partitions"])
         )
 
-        pipeline = build_nlp_pipeline(
+               pipeline = build_nlp_pipeline(
             embeddings_model=args.embeddings_model,
             ner_model=args.ner_model,
             pos_model=args.pos_model,
             dep_model=args.dep_model,
+            config=config,
         )
         model = pipeline.fit(raw_df.limit(1))
         annotated = model.transform(raw_df).select(
