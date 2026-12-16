@@ -517,7 +517,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             .repartition(config["partitions"])
         )
 
-               pipeline = build_nlp_pipeline(
+        pipeline = build_nlp_pipeline(
             embeddings_model=args.embeddings_model,
             ner_model=args.ner_model,
             pos_model=args.pos_model,
