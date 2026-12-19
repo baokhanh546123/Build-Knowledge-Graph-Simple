@@ -245,6 +245,7 @@ def build_nlp_pipeline(
         .setInputCols(["sentence", "token", "embeddings"])
         .setOutputCol("ner")
         .setBatchSize(config["ner_batch_size"])
+        .setIncludeConfidence(True)
     )
 
     ner_converter = (
